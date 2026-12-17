@@ -122,6 +122,7 @@ type Market = {
   symbol: string;
   decimals: number;
   created: bigint;
+  reserve: bigint | null;
 };
 
 type HistoryItem = { hash: string; text: string; at: number };
@@ -184,7 +185,7 @@ const errorText = (e: unknown): string => {
 // Markets: discover V4 launch curves from factory logs (no Data API needed)
 // ---------------------------------------------------------------------------
 
-const MKEY = "joyswap-markets-v1";
+const MKEY = "joyswap-markets-v2";
 const bigintJson = (_k: string, v: unknown) => (typeof v === "bigint" ? { $big: v.toString() } : v);
 const bigintRevive = (_k: string, v: unknown) =>
   v && typeof v === "object" && "$big" in (v as object) ? BigInt((v as { $big: string }).$big) : v;
@@ -272,12 +273,16 @@ async function loadMarkets() {
       setLoading(true, `Found ${pools.length} launch curve(s). Reading token ${done}/${newest.length}…`, 70 + (30 * done) / Math.max(1, newest.length));
       const token = pool.baseToken;
       try {
-        const [name, symbol, decimals] = await Promise.all([
+        const [name, symbol, decimals, reserve] = await Promise.all([
           client.readContract({ address: token, abi: erc20Abi, functionName: "name" }),
           client.readContract({ address: token, abi: erc20Abi, functionName: "symbol" }),
           client.readContract({ address: token, abi: erc20Abi, functionName: "decimals" }),
+          client
+            .readContract({ address: pool.pool, abi: ammoraLaunchPoolV4Abi, functionName: "quoteReserve" })
+            .then((v) => v as bigint)
+            .catch(() => null),
         ]);
-        markets.push({ pool, token, name, symbol, decimals, created: pool.creationBlock });
+        markets.push({ pool, token, name, symbol, decimals, created: pool.creationBlock, reserve });
       } catch {
         /* skip tokens that do not answer ERC-20 reads */
       }
@@ -287,6 +292,7 @@ async function loadMarkets() {
       }
     }
     setLoading(false);
+    markets.sort((a, b) => Number((b.reserve ?? 0n) > 0n) - Number((a.reserve ?? 0n) > 0n) || Number(b.created - a.created));
     state.markets = markets;
     renderMarkets();
     try {
@@ -324,7 +330,13 @@ function renderMarkets() {
             <strong>${esc(m.symbol)}</strong>
             <small>${esc(m.name)}</small>
           </span>
-          <span class="addr">${short(m.token)}<br/><small>block ${m.created.toLocaleString()}</small></span>
+          <span class="addr">${short(m.token)}<br/>${
+            m.reserve === null || m.reserve === undefined
+              ? `<small>block ${m.created.toLocaleString()}</small>`
+              : m.reserve > 0n
+                ? `<small class="live">● ${fmt(m.reserve, 18, 5)} WETH traded in</small>`
+                : `<small class="cold">no trades yet</small>`
+          }</span>
         </button>
       </li>`,
     )
@@ -704,11 +716,21 @@ async function doCurveSwap(m: Market, plan: CurvePlan) {
   });
   step("Simulating swap…");
   try {
-    await client.call({ account, to: plan.curve, data });
+    await client.simulateContract({
+      account,
+      address: plan.curve,
+      abi: ammoraLaunchPoolV4Abi,
+      functionName: "swapExactInput",
+      args: [plan.amountIn, plan.minOut, plan.baseForQuote, plan.allowPartialFill, account, latest.timestamp + 20n * 60n],
+    });
     el.steps.lastElementChild!.className = "ok";
     el.steps.lastElementChild!.textContent = "Simulation OK.";
   } catch (e) {
-    throw new Error(`simulation failed, nothing was sent: ${errorText(e)}`);
+    const name = (e as { cause?: { data?: { errorName?: string } } })?.cause?.data?.errorName;
+    const hint = (e as { message?: string })?.message?.includes("unknown reason")
+      ? " This launch may not accept trades from outside its own launchpad yet. Try a token marked “WETH traded in”."
+      : "";
+    throw new Error(`simulation failed, nothing was sent: ${name ?? errorText(e)}.${hint}`);
   }
   const { hash, receipt } = await sendAndWait("Swap", { to: plan.curve, data });
   const after = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account], blockNumber: receipt.blockNumber });

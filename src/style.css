@@ -99,3 +99,5 @@ select, input { background: #0e1626; color: var(--text); border: 1px solid var(-
 @keyframes spin { to { transform: rotate(360deg); } }
 .bar.big { height: 8px; margin: 8px 0 4px; }
 .bar i { transition: width 0.4s; }
+.live { color: var(--accent2); }
+.cold { color: #64748b; }
