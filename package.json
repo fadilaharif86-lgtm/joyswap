@@ -1,0 +1,23 @@
+{
+  "name": "joyswap",
+  "version": "1.0.0",
+  "description": "Simple exchange for Ammora launch tokens on GIWA Sepolia, built with @ammora-protocol/sdk",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@ammora-protocol/sdk": "0.4.3",
+    "viem": "2.58.14"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  },
+  "private": true,
+  "type": "module"
+}
