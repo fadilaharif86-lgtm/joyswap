@@ -184,10 +184,43 @@ const errorText = (e: unknown): string => {
 // Markets: discover V4 launch curves from factory logs (no Data API needed)
 // ---------------------------------------------------------------------------
 
+const MKEY = "joyswap-markets-v1";
+const bigintJson = (_k: string, v: unknown) => (typeof v === "bigint" ? { $big: v.toString() } : v);
+const bigintRevive = (_k: string, v: unknown) =>
+  v && typeof v === "object" && "$big" in (v as object) ? BigInt((v as { $big: string }).$big) : v;
+
+function loadCachedMarkets(): boolean {
+  try {
+    const raw = localStorage.getItem(MKEY);
+    if (!raw) return false;
+    const saved = JSON.parse(raw, bigintRevive) as { at: number; windowSel: string; markets: Market[] };
+    if (!saved.markets?.length || saved.windowSel !== el.windowSel.value) return false;
+    state.markets = saved.markets;
+    renderMarkets();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let loadingTimer: number | undefined;
+function setLoading(on: boolean, text = "") {
+  window.clearInterval(loadingTimer);
+  if (!on) return;
+  const started = Date.now();
+  const paint = () => {
+    const sec = Math.round((Date.now() - started) / 1000);
+    el.marketStatus.innerHTML = `<span class="spinner"></span> ${esc(text)} <b>${sec}s</b><br/><small>This reads the blockchain directly and usually takes 20–60 seconds. Please don't refresh the page, it will start over.</small>`;
+  };
+  paint();
+  loadingTimer = window.setInterval(paint, 1000);
+}
+
 async function loadMarkets() {
   el.refreshBtn.disabled = true;
-  el.marketList.innerHTML = "";
-  el.marketStatus.textContent = "Reading the Ammora factory on GIWA Sepolia… (can take ~20–60 s)";
+  const hadCache = loadCachedMarkets();
+  if (!hadCache) el.marketList.innerHTML = "";
+  setLoading(true, hadCache ? "Showing saved list, checking for new launches…" : "Reading the Ammora factory on GIWA Sepolia…");
   try {
     const head = await client.getBlockNumber();
     const back = BigInt(el.windowSel.value);
@@ -207,7 +240,7 @@ async function loadMarkets() {
       minimumWindow: 500n,
     });
     const newest = [...pools].sort((a, b) => Number(b.creationBlock - a.creationBlock)).slice(0, 40);
-    el.marketStatus.textContent = `Found ${pools.length} launch curve(s). Reading token names…`;
+    setLoading(true, `Found ${pools.length} launch curve(s). Reading token names…`);
     const markets: Market[] = [];
     for (const pool of newest) {
       const token = pool.baseToken;
@@ -221,14 +254,25 @@ async function loadMarkets() {
       } catch {
         /* skip tokens that do not answer ERC-20 reads */
       }
-      state.markets = markets;
-      renderMarkets();
+      if (!hadCache) {
+        state.markets = markets;
+        renderMarkets();
+      }
+    }
+    setLoading(false);
+    state.markets = markets;
+    renderMarkets();
+    try {
+      localStorage.setItem(MKEY, JSON.stringify({ at: Date.now(), windowSel: el.windowSel.value, markets }, bigintJson));
+    } catch {
+      /* storage full or blocked: fine */
     }
     el.marketStatus.textContent = markets.length
       ? `${markets.length} market(s) from blocks ${fromBlock.toLocaleString()}–${toBlock.toLocaleString()}`
       : "No new launches in this window. Try a longer window.";
   } catch (e) {
-    el.marketStatus.textContent = `Could not read markets: ${errorText(e)}`;
+    setLoading(false);
+    el.marketStatus.textContent = `Could not read markets: ${errorText(e)}. Press Refresh to try again.`;
   } finally {
     el.refreshBtn.disabled = false;
   }
