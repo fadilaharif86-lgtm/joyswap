@@ -204,23 +204,36 @@ function loadCachedMarkets(): boolean {
 }
 
 let loadingTimer: number | undefined;
-function setLoading(on: boolean, text = "") {
-  window.clearInterval(loadingTimer);
-  if (!on) return;
-  const started = Date.now();
-  const paint = () => {
-    const sec = Math.round((Date.now() - started) / 1000);
-    el.marketStatus.innerHTML = `<span class="spinner"></span> ${esc(text)} <b>${sec}s</b><br/><small>This reads the blockchain directly and usually takes 20–60 seconds. Please don't refresh the page, it will start over.</small>`;
-  };
-  paint();
-  loadingTimer = window.setInterval(paint, 1000);
+let loadingStarted = 0;
+let loadingText = "";
+let loadingPct = 0;
+function paintLoading() {
+  const sec = Math.round((Date.now() - loadingStarted) / 1000);
+  el.marketStatus.innerHTML = `<span class="spinner"></span> ${esc(loadingText)} <b>${sec}s</b>
+    <div class="bar big"><i style="width:${loadingPct.toFixed(0)}%"></i></div>
+    <small>${loadingPct.toFixed(0)}% · Reading the blockchain directly, usually 20–60 seconds. Please don't refresh the page, it will start over.</small>`;
+}
+function setLoading(on: boolean, text = "", pct?: number) {
+  if (!on) {
+    window.clearInterval(loadingTimer);
+    loadingTimer = undefined;
+    return;
+  }
+  loadingText = text;
+  if (pct !== undefined) loadingPct = pct;
+  if (loadingTimer === undefined) {
+    loadingStarted = Date.now();
+    loadingTimer = window.setInterval(paintLoading, 1000);
+  }
+  paintLoading();
 }
 
 async function loadMarkets() {
   el.refreshBtn.disabled = true;
   const hadCache = loadCachedMarkets();
   if (!hadCache) el.marketList.innerHTML = "";
-  setLoading(true, hadCache ? "Showing saved list, checking for new launches…" : "Reading the Ammora factory on GIWA Sepolia…");
+  loadingPct = 0;
+  setLoading(true, hadCache ? "Showing saved list, checking for new launches…" : "Reading the Ammora factory on GIWA Sepolia…", 0);
   try {
     const head = await client.getBlockNumber();
     const back = BigInt(el.windowSel.value);
@@ -230,19 +243,33 @@ async function loadMarkets() {
       ...giwaSepoliaAutoRoute,
       factories: giwaSepoliaAutoRoute.factories.filter((f) => f.kind === "dbc"),
     };
-    const pools = await discoverAmmoraPools({
-      clients: [client],
-      deployment,
-      fromBlock,
-      toBlock,
-      initialWindow: 10_000n,
-      maximumWindow: 10_000n,
-      minimumWindow: 500n,
-    });
+    // Scan in slices so the page can show real progress (scan = first 70% of the bar).
+    const slices = 6n;
+    const span = toBlock - fromBlock + 1n;
+    const size = span / slices + 1n;
+    const pools: AmmoraDiscoveredPool[] = [];
+    for (let i = 0n; i < slices; i++) {
+      const a = fromBlock + i * size;
+      if (a > toBlock) break;
+      const b = a + size - 1n > toBlock ? toBlock : a + size - 1n;
+      setLoading(true, `Scanning blocks ${a.toLocaleString()}–${b.toLocaleString()}…`, Number((i * 70n) / slices));
+      const part = await discoverAmmoraPools({
+        clients: [client],
+        deployment,
+        fromBlock: a,
+        toBlock: b,
+        initialWindow: 10_000n,
+        maximumWindow: 10_000n,
+        minimumWindow: 500n,
+      });
+      pools.push(...part);
+    }
     const newest = [...pools].sort((a, b) => Number(b.creationBlock - a.creationBlock)).slice(0, 40);
-    setLoading(true, `Found ${pools.length} launch curve(s). Reading token names…`);
     const markets: Market[] = [];
+    let done = 0;
     for (const pool of newest) {
+      done++;
+      setLoading(true, `Found ${pools.length} launch curve(s). Reading token ${done}/${newest.length}…`, 70 + (30 * done) / Math.max(1, newest.length));
       const token = pool.baseToken;
       try {
         const [name, symbol, decimals] = await Promise.all([
@@ -328,7 +355,7 @@ async function selectMarket(m: Market) {
       <a href="${EXPLORER}/token/${m.token}" target="_blank" rel="noopener">Token ${short(m.token)}</a> ·
       <a href="${EXPLORER}/address/${m.pool.pool}" target="_blank" rel="noopener">Curve ${short(m.pool.pool)}</a>
     </div>
-    <div id="curveInfo" class="muted">Reading curve…</div>`;
+    <div id="curveInfo" class="muted"><span class="spinner"></span> Loading token info from the curve, please wait…</div>`;
   updateLabels();
   refreshBalance();
   try {
@@ -546,9 +573,10 @@ async function getQuote() {
   }
   if (amountIn <= 0n) return alert("Enter an amount above zero.");
   el.quoteBtn.disabled = true;
+  el.quoteBtn.textContent = "Getting quote…";
   el.steps.innerHTML = "";
   resetQuote();
-  step("Reading live curve and route…");
+  step(`<span class="spinner"></span> Getting the best price, this takes 5–20 seconds…`);
   try {
     const routes = await routeClient(m);
     const quote = await routes.quoteExactIn({
@@ -574,7 +602,7 @@ async function getQuote() {
   } catch (routeError) {
     state.routes = null;
     el.steps.lastElementChild!.className = "run";
-    el.steps.lastElementChild!.textContent = "Router has no route yet, trying the launch curve directly…";
+    el.steps.lastElementChild!.innerHTML = `<span class="spinner"></span> Router has no route yet, asking the launch curve directly…`;
     try {
       const plan = await curveQuote(m, amountIn);
       state.curvePlan = plan;
@@ -598,6 +626,7 @@ async function getQuote() {
     }
   } finally {
     el.quoteBtn.disabled = false;
+    el.quoteBtn.textContent = "Get quote";
   }
 }
 
@@ -635,9 +664,9 @@ async function curveQuote(m: Market, amountIn: bigint): Promise<CurvePlan> {
 }
 
 async function sendAndWait(label: string, tx: { to: Address; data?: `0x${string}`; value?: bigint }) {
-  step(`${label}: confirm in your wallet…`);
+  step(`<span class="spinner"></span> ${label}: confirm in your wallet…`);
   const hash = await state.wallet!.sendTransaction({ account: state.account!, chain: giwa, ...tx });
-  el.steps.lastElementChild!.innerHTML = `${label}: sent, waiting… <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">view tx</a>`;
+  el.steps.lastElementChild!.innerHTML = `<span class="spinner"></span> ${label}: sent, waiting for the block… <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">view tx</a>`;
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== "success") throw new Error(`${label} reverted`);
   el.steps.lastElementChild!.className = "ok";
