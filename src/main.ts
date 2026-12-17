@@ -743,13 +743,33 @@ async function doCurveSwap(m: Market, plan: CurvePlan) {
   el.steps.lastElementChild!.className = "ok";
   el.steps.lastElementChild!.textContent = "Simulation OK.";
   const { hash, receipt } = await sendAndWait("Swap", { to: plan.curve, data });
-  const after = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account], blockNumber: receipt.blockNumber });
-  const got = after - before;
+  addHistory({ hash, text: `${state.side === "buy" ? "Bought" : "Sold"} ${fmt(plan.amountIn, p.inDec)} ${p.inSym} → ${p.outSym}`, at: Date.now() });
+  // The swap is already confirmed here. Reading the new balance is best effort: a lagging RPC node must not
+  // turn a successful swap into an error.
+  let got = plan.expectedOut;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const head = await client.getBlockNumber({ cacheTime: 0 });
+      if (head < receipt.blockNumber) throw new Error("node behind");
+      const after = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account] });
+      if (after > before) {
+        got = after - before;
+        break;
+      }
+    } catch {
+      /* retry */
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
   if (plan.baseForQuote && got > 0n) {
-    await sendAndWait("Unwrap WETH to ETH", {
-      to: WETH,
-      data: encodeFunctionData({ abi: wethAbi, functionName: "withdraw", args: [got] }),
-    });
+    try {
+      await sendAndWait("Unwrap WETH to ETH", {
+        to: WETH,
+        data: encodeFunctionData({ abi: wethAbi, functionName: "withdraw", args: [got] }),
+      });
+    } catch (e) {
+      step(`Swap is done, but unwrapping to ETH did not finish (${esc(errorText(e))}). You keep the WETH and can unwrap it later.`, "err");
+    }
   }
   return { hash, got };
 }
@@ -831,7 +851,7 @@ const readHistory = (): HistoryItem[] => {
   }
 };
 function addHistory(item: HistoryItem) {
-  const list = [item, ...readHistory()].slice(0, 30);
+  const list = [item, ...readHistory().filter((h) => h.hash !== item.hash)].slice(0, 30);
   localStorage.setItem(HKEY, JSON.stringify(list));
   renderHistory();
 }
