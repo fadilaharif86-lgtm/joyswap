@@ -714,24 +714,34 @@ async function doCurveSwap(m: Market, plan: CurvePlan) {
     functionName: "swapExactInput",
     args: [plan.amountIn, plan.minOut, plan.baseForQuote, plan.allowPartialFill, account, latest.timestamp + 20n * 60n],
   });
-  step("Simulating swap…");
-  try {
-    await client.simulateContract({
-      account,
-      address: plan.curve,
-      abi: ammoraLaunchPoolV4Abi,
-      functionName: "swapExactInput",
-      args: [plan.amountIn, plan.minOut, plan.baseForQuote, plan.allowPartialFill, account, latest.timestamp + 20n * 60n],
-    });
-    el.steps.lastElementChild!.className = "ok";
-    el.steps.lastElementChild!.textContent = "Simulation OK.";
-  } catch (e) {
-    const name = (e as { cause?: { data?: { errorName?: string } } })?.cause?.data?.errorName;
-    const hint = (e as { message?: string })?.message?.includes("unknown reason")
-      ? " This launch may not accept trades from outside its own launchpad yet. Try a token marked “WETH traded in”."
-      : "";
-    throw new Error(`simulation failed, nothing was sent: ${name ?? errorText(e)}.${hint}`);
+  step(`<span class="spinner"></span> Simulating swap…`);
+  // Public RPC nodes can lag a few seconds behind a just-confirmed approval, so retry before giving up.
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    try {
+      await client.simulateContract({
+        account,
+        address: plan.curve,
+        abi: ammoraLaunchPoolV4Abi,
+        functionName: "swapExactInput",
+        args: [plan.amountIn, plan.minOut, plan.baseForQuote, plan.allowPartialFill, account, latest.timestamp + 20n * 60n],
+      });
+      lastError = undefined;
+      break;
+    } catch (e) {
+      lastError = e;
+      const name = (e as { cause?: { data?: { errorName?: string } } })?.cause?.data?.errorName;
+      if (name) break; // a real contract error, retrying will not help
+      el.steps.lastElementChild!.innerHTML = `<span class="spinner"></span> Waiting for the network to see your approval (try ${attempt}/6)…`;
+      await new Promise((r) => setTimeout(r, 2500));
+    }
   }
+  if (lastError) {
+    const name = (lastError as { cause?: { data?: { errorName?: string } } })?.cause?.data?.errorName;
+    throw new Error(`simulation failed, nothing was sent: ${name ?? errorText(lastError)}. Your approval is saved, press Get quote and Swap again in a minute.`);
+  }
+  el.steps.lastElementChild!.className = "ok";
+  el.steps.lastElementChild!.textContent = "Simulation OK.";
   const { hash, receipt } = await sendAndWait("Swap", { to: plan.curve, data });
   const after = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account], blockNumber: receipt.blockNumber });
   const got = after - before;
