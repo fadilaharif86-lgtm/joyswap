@@ -4,6 +4,7 @@ import {
   createWalletClient,
   custom,
   defineChain,
+  encodeFunctionData,
   erc20Abi,
   formatUnits,
   getAddress,
@@ -19,7 +20,10 @@ import {
   AMMORA_NATIVE_TOKEN,
   AmmoraRouteClient,
   AmmoraV4LaunchCurveClient,
+  ammoraLaunchFactoryV4Abi,
+  ammoraLaunchPoolV4Abi,
   discoverAmmoraPools,
+  verifyAmmoraV4CoreAtBlock,
   giwaSepoliaAutoRoute,
   giwaSepoliaAutoRouteCatalog,
   giwaSepoliaAutoRouteDeployment,
@@ -79,8 +83,33 @@ const client = createPublicClient({ chain: giwa, transport: pacedHttp(RPC_URL) }
 const v4Launch = giwaSepoliaAutoRouteDeployment.contracts.launch as {
   factory: Address;
   feePolicy?: Address;
+  configRegistry: Address;
+  graduationAdapter?: Address;
 };
 const curveCore = { launchFactory: v4Launch.factory, feePolicy: v4Launch.feePolicy as Address };
+const fullCore = {
+  configRegistry: v4Launch.configRegistry,
+  launchFactory: v4Launch.factory,
+  graduationAdapter: v4Launch.graduationAdapter as Address,
+  feePolicy: v4Launch.feePolicy as Address,
+};
+const WETH = giwaSepoliaAutoRoute.wrappedNative as Address;
+const wethAbi = [
+  ...erc20Abi,
+  { type: "function", name: "deposit", stateMutability: "payable", inputs: [], outputs: [] },
+  { type: "function", name: "withdraw", stateMutability: "nonpayable", inputs: [{ name: "wad", type: "uint256" }], outputs: [] },
+] as const;
+
+/** A direct launch-curve trade, used when the aggregation router has no route for a new curve yet. */
+type CurvePlan = {
+  curve: Address;
+  amountIn: bigint;
+  expectedOut: bigint;
+  minOut: bigint;
+  baseForQuote: boolean;
+  allowPartialFill: boolean;
+  tokenIn: Address;
+};
 
 // ---------------------------------------------------------------------------
 // State
@@ -106,6 +135,7 @@ const state = {
   provider: null as EIP1193Provider | null,
   routes: null as AmmoraRouteClient | null,
   quote: null as AmmoraRouteQuote | null,
+  curvePlan: null as CurvePlan | null,
   busy: false,
 };
 
@@ -426,6 +456,7 @@ el.slippage.addEventListener("change", resetQuote);
 
 function resetQuote() {
   state.quote = null;
+  state.curvePlan = null;
   el.quoteBox.classList.add("hidden");
   el.quoteBox.innerHTML = "";
   el.swapBtn.disabled = true;
@@ -496,25 +527,149 @@ async function getQuote() {
     el.steps.lastElementChild!.textContent = "Quote ready. Review it, then press Swap.";
     el.swapBtn.disabled = !state.account;
     if (!state.account) step("Connect your wallet to swap.", "err");
-  } catch (e) {
-    el.steps.lastElementChild!.className = "err";
-    el.steps.lastElementChild!.textContent = `No quote: ${errorText(e)}`;
+  } catch (routeError) {
     state.routes = null;
+    el.steps.lastElementChild!.className = "run";
+    el.steps.lastElementChild!.textContent = "Router has no route yet, trying the launch curve directly…";
+    try {
+      const plan = await curveQuote(m, amountIn);
+      state.curvePlan = plan;
+      const outDec = state.side === "buy" ? m.decimals : 18;
+      const outSym = state.side === "buy" ? m.symbol : "ETH";
+      const inSym = state.side === "buy" ? "ETH" : m.symbol;
+      el.quoteBox.innerHTML = `
+        <div><span>You pay</span><b>${fmt(plan.amountIn, p.inDec)} ${esc(inSym)}</b></div>
+        <div><span>You get (expected)</span><b>${fmt(plan.expectedOut, outDec)} ${esc(outSym)}</b></div>
+        <div><span>Minimum after slippage</span><b>${fmt(plan.minOut, outDec)} ${esc(outSym)}</b></div>
+        <div><span>Route</span><b>Direct launch curve ${short(plan.curve)}</b></div>
+        <div><span>Steps</span><b>${state.side === "buy" ? "wrap ETH → approve WETH → swap" : "approve → swap → unwrap WETH"}</b></div>`;
+      el.quoteBox.classList.remove("hidden");
+      el.steps.lastElementChild!.className = "ok";
+      el.steps.lastElementChild!.textContent = "Quote ready (direct curve). Review it, then press Swap.";
+      el.swapBtn.disabled = !state.account;
+      if (!state.account) step("Connect your wallet to swap.", "err");
+    } catch (e) {
+      el.steps.lastElementChild!.className = "err";
+      el.steps.lastElementChild!.textContent = `No quote: ${errorText(e)} (router: ${errorText(routeError)})`;
+    }
   } finally {
     el.quoteBtn.disabled = false;
   }
 }
 
+async function curveQuote(m: Market, amountIn: bigint): Promise<CurvePlan> {
+  const curve = m.pool.pool;
+  const blockNumber = await resolveAmmoraFinalizedHead([client], giwaSepoliaAutoRoute.finality);
+  await verifyAmmoraV4CoreAtBlock(client, fullCore, blockNumber);
+  const factoryToken = await client.readContract({
+    address: fullCore.launchFactory,
+    abi: ammoraLaunchFactoryV4Abi,
+    functionName: "tokenForCurve",
+    args: [curve],
+    blockNumber,
+  });
+  if ((factoryToken as string).toLowerCase() !== m.token.toLowerCase()) throw new Error("curve is not bound to this token");
+  const sdk = new AmmoraV4LaunchCurveClient(client, curve, curveCore);
+  const baseForQuote = state.side === "sell";
+  const { state: cs, quote, fill, wouldLeaveTerminalDust } = await sdk.inspectExactInputAtBlock(amountIn, baseForQuote, blockNumber);
+  if (cs.status !== 1) throw new Error("this curve is not active (it may have graduated)");
+  if (cs.quoteToken.toLowerCase() !== WETH.toLowerCase()) throw new Error("this curve does not trade against WETH");
+  if (fill.kind === "terminal-dust" || wouldLeaveTerminalDust) throw new Error("amount would leave the curve unable to graduate, try a smaller amount");
+  if (fill.kind !== "full" && fill.kind !== "graduation-boundary") throw new Error(`the curve can only fill part of this amount (${fill.kind}), try a smaller amount`);
+  if (quote.amountOut <= 0n) throw new Error("amount too small, the curve returns nothing");
+  const slip = BigInt(Number(el.slippage.value));
+  const min = (quote.amountOut * (10_000n - slip)) / 10_000n;
+  return {
+    curve,
+    amountIn,
+    expectedOut: quote.amountOut,
+    minOut: min === 0n ? 1n : min,
+    baseForQuote,
+    allowPartialFill: fill.allowPartialFill,
+    tokenIn: baseForQuote ? m.token : WETH,
+  };
+}
+
+async function sendAndWait(label: string, tx: { to: Address; data?: `0x${string}`; value?: bigint }) {
+  step(`${label}: confirm in your wallet…`);
+  const hash = await state.wallet!.sendTransaction({ account: state.account!, chain: giwa, ...tx });
+  el.steps.lastElementChild!.innerHTML = `${label}: sent, waiting… <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">view tx</a>`;
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== "success") throw new Error(`${label} reverted`);
+  el.steps.lastElementChild!.className = "ok";
+  el.steps.lastElementChild!.innerHTML = `${label}: done ✓ <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">view tx</a>`;
+  return { hash, receipt };
+}
+
+async function doCurveSwap(m: Market, plan: CurvePlan) {
+  const account = state.account!;
+  const p = pair(m);
+  if (!plan.baseForQuote) {
+    const wethBal = await client.readContract({ address: WETH, abi: erc20Abi, functionName: "balanceOf", args: [account] });
+    if (wethBal < plan.amountIn) {
+      await sendAndWait("Wrap ETH to WETH", {
+        to: WETH,
+        data: encodeFunctionData({ abi: wethAbi, functionName: "deposit" }),
+        value: plan.amountIn - wethBal,
+      });
+    }
+  }
+  const allowance = await client.readContract({ address: plan.tokenIn, abi: erc20Abi, functionName: "allowance", args: [account, plan.curve] });
+  if (allowance < plan.amountIn) {
+    await sendAndWait(`Approve ${p.inSym === "ETH" ? "WETH" : p.inSym}`, {
+      to: plan.tokenIn,
+      data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [plan.curve, plan.amountIn] }),
+    });
+  }
+  const outToken = plan.baseForQuote ? WETH : m.token;
+  const before = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account] });
+  const latest = await client.getBlock({ blockTag: "latest" });
+  const data = encodeFunctionData({
+    abi: ammoraLaunchPoolV4Abi,
+    functionName: "swapExactInput",
+    args: [plan.amountIn, plan.minOut, plan.baseForQuote, plan.allowPartialFill, account, latest.timestamp + 20n * 60n],
+  });
+  step("Simulating swap…");
+  try {
+    await client.call({ account, to: plan.curve, data });
+    el.steps.lastElementChild!.className = "ok";
+    el.steps.lastElementChild!.textContent = "Simulation OK.";
+  } catch (e) {
+    throw new Error(`simulation failed, nothing was sent: ${errorText(e)}`);
+  }
+  const { hash, receipt } = await sendAndWait("Swap", { to: plan.curve, data });
+  const after = await client.readContract({ address: outToken, abi: erc20Abi, functionName: "balanceOf", args: [account], blockNumber: receipt.blockNumber });
+  const got = after - before;
+  if (plan.baseForQuote && got > 0n) {
+    await sendAndWait("Unwrap WETH to ETH", {
+      to: WETH,
+      data: encodeFunctionData({ abi: wethAbi, functionName: "withdraw", args: [got] }),
+    });
+  }
+  return { hash, got };
+}
+
 async function doSwap() {
   const m = state.selected;
   const quote = state.quote;
-  if (!m || !quote || !state.account || !state.wallet || !state.provider || state.busy) return;
+  const curvePlan = state.curvePlan;
+  if (!m || (!quote && !curvePlan) || !state.account || !state.wallet || !state.provider || state.busy) return;
   state.busy = true;
   el.swapBtn.disabled = true;
   el.quoteBtn.disabled = true;
   const p = pair(m);
   try {
     await ensureGiwa(state.provider);
+    if (!quote && curvePlan) {
+      const { hash, got } = await doCurveSwap(m, curvePlan);
+      const text = `${state.side === "buy" ? "Bought" : "Sold"} ${fmt(curvePlan.amountIn, p.inDec)} ${p.inSym} → ${fmt(got, p.outDec)} ${p.outSym}`;
+      step(`✅ ${esc(text)} · <a href="${EXPLORER}/tx/${hash}" target="_blank" rel="noopener">explorer</a>`, "ok");
+      addHistory({ hash, text, at: Date.now() });
+      resetQuote();
+      refreshBalance();
+      return;
+    }
+    if (!quote) return;
     const routes = await routeClient(m);
     step("Preparing transaction…");
     const prepared: AmmoraPreparedRoute = await routes.prepareExactIn(quote, {
